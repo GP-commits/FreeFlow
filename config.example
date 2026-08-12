@@ -1,0 +1,14 @@
+# FreeFlow configuration
+# English decoding improves consistency for Indian English. Set to auto if you
+# regularly dictate whole sentences in Hindi or another language.
+FREEFLOW_LANGUAGE=en
+# Large-v3 Turbo gives substantially better accent/name recognition while its
+# Q5 quantization keeps the download around 547 MiB and runs well on modern CPUs.
+FREEFLOW_MODEL=large-v3-turbo-q5_0
+FREEFLOW_PASTE=true
+FREEFLOW_CLEANUP=true
+FREEFLOW_ENTER=false
+FREEFLOW_THREADS=6
+FREEFLOW_AUDIO_DEVICE=default
+# Safety cutoff so a forgotten recording cannot hold the microphone forever.
+FREEFLOW_MAX_SECONDS=120

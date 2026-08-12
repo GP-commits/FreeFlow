@@ -1,0 +1,31 @@
+name: Feature request
+description: Propose a focused improvement to FreeFlow.
+title: "[Feature]: "
+labels: [enhancement, needs-triage]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What user problem would this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Explain the behavior and any alternatives you considered.
+    validations:
+      required: true
+  - type: textarea
+    id: privacy
+    attributes:
+      label: Privacy and platform impact
+      description: Note new permissions, network access, dependencies, or desktop integrations.
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope check
+      options:
+        - label: This proposal preserves local processing and does not require an account or cloud service.
+          required: true

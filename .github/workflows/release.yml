@@ -1,0 +1,20 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build source archive
+        run: git archive --format=tar.gz --prefix="freeflow-${GITHUB_REF_NAME#v}/" -o "freeflow-${GITHUB_REF_NAME#v}.tar.gz" HEAD
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" "freeflow-${GITHUB_REF_NAME#v}.tar.gz" --generate-notes --verify-tag

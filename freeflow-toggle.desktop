@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Open FreeFlow
+Comment=Open local voice dictation controls
+Exec=freeflow toggle
+Icon=audio-input-microphone
+Terminal=false
+NoDisplay=true

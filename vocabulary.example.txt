@@ -1,0 +1,14 @@
+# Delete these examples and add your own names/terms, one per line.
+# Blank lines and lines beginning with # are ignored.
+Bengaluru
+Hyderabad
+Gurugram
+Kolkata
+Ahmedabad
+Thiruvananthapuram
+UPI
+Aadhaar
+WhatsApp
+rupees
+lakh
+crore
