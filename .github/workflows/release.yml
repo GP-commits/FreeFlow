@@ -11,7 +11,7 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build source archive
         run: git archive --format=tar.gz --prefix="freeflow-${GITHUB_REF_NAME#v}/" -o "freeflow-${GITHUB_REF_NAME#v}.tar.gz" HEAD
       - name: Publish GitHub release
