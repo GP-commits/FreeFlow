@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Small, dependency-free desktop controller for FreeFlow."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import socket
+import subprocess
+import threading
+import tkinter as tk
+from tkinter import messagebox, ttk
+
+
+DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "freeflow"
+RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", f"/tmp/freeflow-{os.getuid()}")) / "freeflow"
+COMMAND = DATA_DIR / "bin/freeflow"
+PID_FILE = RUNTIME_DIR / "recorder.pid"
+CONTROL_SOCKET = RUNTIME_DIR / "ui-control.sock"
+
+
+def recorder_pid() -> int | None:
+    try:
+        pid = int(PID_FILE.read_text().strip())
+        os.kill(pid, 0)
+        return pid
+    except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
+        return None
+
+
+class FreeFlowUI:
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.busy = False
+        self.last_recording = False
+        root.title("FreeFlow")
+        root.geometry("430x330")
+        root.minsize(390, 300)
+        root.protocol("WM_DELETE_WINDOW", self.close)
+
+        style = ttk.Style()
+        style.configure("Title.TLabel", font=("Sans", 18, "bold"))
+        style.configure("State.TLabel", font=("Sans", 12, "bold"))
+        style.configure("Main.TButton", font=("Sans", 14, "bold"), padding=18)
+
+        frame = ttk.Frame(root, padding=24)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="FreeFlow", style="Title.TLabel").pack()
+        ttk.Label(frame, text="Private Indian-English voice typing", foreground="#666").pack(pady=(2, 18))
+
+        self.state_label = ttk.Label(frame, text="Ready", style="State.TLabel", foreground="#19733b")
+        self.state_label.pack(pady=(0, 12))
+
+        self.toggle_button = ttk.Button(frame, text="Start listening", style="Main.TButton", command=self.toggle)
+        self.toggle_button.pack(fill="x")
+
+        self.cancel_button = ttk.Button(frame, text="Cancel recording", command=self.cancel)
+        self.cancel_button.pack(pady=9)
+
+        ttk.Label(frame, text="Shortcut: Meta + Alt + Space", foreground="#555").pack(pady=(6, 8))
+        self.output = tk.Text(frame, height=4, wrap="word", state="disabled", relief="flat", background="#f2f2f2")
+        self.output.pack(fill="both", expand=True)
+        self.set_output("Click Start, return to your text field, speak, then use the shortcut or this window to stop.")
+        root.after(400, self.refresh)
+
+    def set_output(self, text: str) -> None:
+        self.output.configure(state="normal")
+        self.output.delete("1.0", "end")
+        self.output.insert("1.0", text)
+        self.output.configure(state="disabled")
+
+    def show(self) -> None:
+        self.root.deiconify()
+        self.root.lift()
+        self.root.attributes("-topmost", True)
+        self.root.after(250, lambda: self.root.attributes("-topmost", False))
+        self.root.focus_force()
+
+    def run_async(self, action: str, finished) -> None:
+        def worker() -> None:
+            result = subprocess.run(
+                [str(COMMAND), action], text=True, capture_output=True, check=False
+            )
+            self.root.after(0, lambda: finished(result))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def toggle(self) -> None:
+        if self.busy:
+            return
+        if recorder_pid():
+            self.stop()
+        else:
+            self.start()
+
+    def start(self) -> None:
+        self.busy = True
+        self.state_label.configure(text="Starting microphone…", foreground="#a05a00")
+        self.toggle_button.configure(state="disabled")
+
+        def finished(result: subprocess.CompletedProcess[str]) -> None:
+            self.busy = False
+            if result.returncode == 0 and recorder_pid():
+                self.state_label.configure(text="● Listening", foreground="#c62828")
+                self.toggle_button.configure(text="Stop and transcribe", state="normal")
+                self.set_output("Listening now. Return to the text field where you want the words inserted.")
+            else:
+                self.state_label.configure(text="Microphone error", foreground="#c62828")
+                self.toggle_button.configure(text="Try again", state="normal")
+                self.set_output(result.stderr.strip() or "Could not start recording. Check the microphone input device.")
+
+        self.run_async("start", finished)
+
+    def stop(self) -> None:
+        self.busy = True
+        self.state_label.configure(text="Transcribing locally…", foreground="#a05a00")
+        self.toggle_button.configure(state="disabled")
+        self.set_output("Processing speech. The window will hide briefly so text is pasted into your previous app.")
+        # Hiding returns focus to the previously active application before paste.
+        self.root.after(250, self.root.withdraw)
+
+        def finished(result: subprocess.CompletedProcess[str]) -> None:
+            self.root.deiconify()
+            self.root.lift()
+            self.busy = False
+            self.state_label.configure(text="Ready", foreground="#19733b")
+            self.toggle_button.configure(text="Start listening", state="normal")
+            transcript = result.stdout.strip()
+            if result.returncode == 0 and transcript:
+                self.set_output(transcript)
+            else:
+                self.set_output(result.stderr.strip() or "No speech was detected. Try again closer to the microphone.")
+
+        self.root.after(320, lambda: self.run_async("stop", finished))
+
+    def cancel(self) -> None:
+        if not recorder_pid():
+            self.set_output("There is no active recording.")
+            return
+        self.run_async("cancel", lambda _result: self.set_output("Recording cancelled."))
+
+    def refresh(self) -> None:
+        recording = recorder_pid() is not None
+        if not self.busy:
+            if recording:
+                self.state_label.configure(text="● Listening", foreground="#c62828")
+                self.toggle_button.configure(text="Stop and transcribe", state="normal")
+            else:
+                self.state_label.configure(text="Ready", foreground="#19733b")
+                self.toggle_button.configure(text="Start listening", state="normal")
+        self.last_recording = recording
+        self.root.after(400, self.refresh)
+
+    def close(self) -> None:
+        if recorder_pid() and not messagebox.askyesno(
+            "FreeFlow", "A recording is active. Cancel it and close FreeFlow?"
+        ):
+            return
+        if recorder_pid():
+            subprocess.run([str(COMMAND), "cancel"], check=False)
+        try:
+            CONTROL_SOCKET.unlink()
+        except FileNotFoundError:
+            pass
+        self.root.destroy()
+
+
+def show_existing_window() -> bool:
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.connect(str(CONTROL_SOCKET))
+            client.sendall(b"show")
+        return True
+    except (FileNotFoundError, ConnectionRefusedError, OSError):
+        return False
+
+
+def listen_for_show(root: tk.Tk, ui: FreeFlowUI, server: socket.socket) -> None:
+    while True:
+        try:
+            connection, _ = server.accept()
+            with connection:
+                if connection.recv(32) == b"show":
+                    root.after(0, ui.show)
+        except OSError:
+            return
+
+
+if __name__ == "__main__":
+    RUNTIME_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if show_existing_window():
+        raise SystemExit(0)
+    try:
+        CONTROL_SOCKET.unlink()
+    except FileNotFoundError:
+        pass
+    server_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server_socket.bind(str(CONTROL_SOCKET))
+    os.chmod(CONTROL_SOCKET, 0o600)
+    server_socket.listen(2)
+    root = tk.Tk()
+    app = FreeFlowUI(root)
+    threading.Thread(
+        target=listen_for_show, args=(root, app, server_socket), daemon=True
+    ).start()
+    root.mainloop()

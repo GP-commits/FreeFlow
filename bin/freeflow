@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+APP_NAME="FreeFlow"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/freeflow"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/freeflow"
+RUNTIME_BASE="${XDG_RUNTIME_DIR:-/tmp/freeflow-$UID}"
+RUNTIME_DIR="$RUNTIME_BASE/freeflow"
+CONFIG_FILE="$CONFIG_DIR/config"
+PID_FILE="$RUNTIME_DIR/recorder.pid"
+AUDIO_FILE="$RUNTIME_DIR/dictation.wav"
+LOCK_FILE="$RUNTIME_DIR/action.lock"
+
+mkdir -p "$CONFIG_DIR" "$RUNTIME_DIR"
+chmod 700 "$RUNTIME_DIR"
+
+if [[ ! -f "$CONFIG_FILE" ]]; then
+    cp "$DATA_DIR/config.example" "$CONFIG_FILE"
+fi
+# shellcheck disable=SC1090
+source "$CONFIG_FILE"
+
+FREEFLOW_LANGUAGE="${FREEFLOW_LANGUAGE:-en}"
+FREEFLOW_MODEL="${FREEFLOW_MODEL:-large-v3-turbo-q5_0}"
+FREEFLOW_PASTE="${FREEFLOW_PASTE:-true}"
+FREEFLOW_CLEANUP="${FREEFLOW_CLEANUP:-true}"
+FREEFLOW_ENTER="${FREEFLOW_ENTER:-false}"
+FREEFLOW_THREADS="${FREEFLOW_THREADS:-6}"
+FREEFLOW_AUDIO_DEVICE="${FREEFLOW_AUDIO_DEVICE:-default}"
+FREEFLOW_MAX_SECONDS="${FREEFLOW_MAX_SECONDS:-120}"
+FREEFLOW_YDOTOOL_SOCKET="/run/ydotoold/freeflow.sock"
+if [[ -S "$FREEFLOW_YDOTOOL_SOCKET" ]]; then
+    export YDOTOOL_SOCKET="$FREEFLOW_YDOTOOL_SOCKET"
+fi
+
+notify() {
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send --app-name="$APP_NAME" "$@" >/dev/null 2>&1 || true
+    fi
+}
+
+is_recording() {
+    [[ -s "$PID_FILE" ]] || return 1
+    local pid
+    pid="$(<"$PID_FILE")"
+    kill -0 "$pid" 2>/dev/null
+}
+
+start_recording() {
+    if is_recording; then
+        notify "FreeFlow is already listening" "Press the shortcut again to transcribe."
+        return 0
+    fi
+    rm -f "$PID_FILE" "$AUDIO_FILE"
+    arecord -q -D "$FREEFLOW_AUDIO_DEVICE" -f S16_LE -r 16000 -c 1 -t wav \
+        -d "$FREEFLOW_MAX_SECONDS" "$AUDIO_FILE" \
+        >"$RUNTIME_DIR/arecord.log" 2>&1 &
+    local recorder_pid=$!
+    printf '%s\n' "$recorder_pid" > "$PID_FILE"
+    sleep 0.15
+    if ! kill -0 "$recorder_pid" 2>/dev/null; then
+        rm -f "$PID_FILE"
+        notify --urgency=critical "FreeFlow could not access the microphone" "Check the audio device in ~/.config/freeflow/config"
+        return 1
+    fi
+    notify --expire-time=1200 "Listening…" "Press Meta+Alt+Space again when finished."
+}
+
+stop_recording() {
+    if ! is_recording; then
+        rm -f "$PID_FILE"
+        notify "FreeFlow is not recording" "Press the shortcut to start."
+        return 1
+    fi
+
+    local recorder_pid
+    recorder_pid="$(<"$PID_FILE")"
+    kill -INT "$recorder_pid" 2>/dev/null || true
+    local count=0
+    while kill -0 "$recorder_pid" 2>/dev/null && (( count < 30 )); do
+        sleep 0.1
+        count=$((count + 1))
+    done
+    kill -TERM "$recorder_pid" 2>/dev/null || true
+    rm -f "$PID_FILE"
+
+    if [[ ! -s "$AUDIO_FILE" ]]; then
+        notify --urgency=critical "No audio was recorded" "Check your microphone settings."
+        return 1
+    fi
+    transcribe_file "$AUDIO_FILE" true
+}
+
+copy_and_paste() {
+    local text=$1
+    if command -v wl-copy >/dev/null 2>&1 && [[ "${XDG_SESSION_TYPE:-}" == "wayland" ]]; then
+        printf '%s' "$text" | wl-copy
+    elif command -v xclip >/dev/null 2>&1; then
+        printf '%s' "$text" | xclip -selection clipboard
+    else
+        notify --urgency=critical "Transcribed, but clipboard support is missing" "$text"
+        printf '%s\n' "$text"
+        return 1
+    fi
+
+    if [[ "$FREEFLOW_PASTE" != "true" ]]; then
+        notify "Transcription copied" "$text"
+        return 0
+    fi
+
+    if command -v ydotool >/dev/null 2>&1; then
+        sleep 0.12
+        # Direct typing is more reliable than Ctrl+V on KDE Wayland. Keep
+        # clipboard paste for non-ASCII text that a virtual US keyboard cannot
+        # represent faithfully.
+        if LC_ALL=C grep -q '[^ -~[:space:]]' <<< "$text"; then
+            ydotool key --key-delay 35 29:1 47:1 47:0 29:0 >/dev/null 2>&1
+        else
+            printf '%s' "$text" | ydotool type --key-delay 2 --file - >/dev/null 2>&1
+        fi || {
+            notify "Transcription copied" "Automatic paste was unavailable; press Ctrl+V."
+            return 0
+        }
+        if [[ "$FREEFLOW_ENTER" == "true" ]]; then
+            sleep 0.08
+            ydotool key 28:1 28:0 >/dev/null 2>&1 || true
+        fi
+    else
+        notify "Transcription copied" "Install ydotool for automatic paste, or press Ctrl+V."
+    fi
+}
+
+transcribe_file() {
+    local input_file=$1
+    local remove_after=${2:-false}
+    local engine="$DATA_DIR/whisper.cpp/build/bin/whisper-cli"
+    local model="$DATA_DIR/models/ggml-$FREEFLOW_MODEL.bin"
+    local output_base="$RUNTIME_DIR/transcript"
+
+    if [[ ! -x "$engine" ]]; then
+        notify --urgency=critical "FreeFlow engine is missing" "Run install-fedora.sh again."
+        return 1
+    fi
+    if [[ ! -f "$model" ]]; then
+        notify --urgency=critical "Model '$FREEFLOW_MODEL' is missing" "Download it into $DATA_DIR/models."
+        return 1
+    fi
+
+    notify --expire-time=2000 "Transcribing…" "Processing locally on this computer."
+    rm -f "$output_base.txt"
+    local language_args=()
+    local prompt_args=()
+    if [[ "$FREEFLOW_LANGUAGE" != "auto" ]]; then
+        language_args=(-l "$FREEFLOW_LANGUAGE")
+    fi
+    if [[ -s "$CONFIG_DIR/vocabulary.txt" ]]; then
+        local vocabulary
+        vocabulary="$(sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' "$CONFIG_DIR/vocabulary.txt" | tr '\n' ',' | sed 's/,$//')"
+        prompt_args=(--prompt "The following is clear Indian English dictation. Vocabulary: $vocabulary")
+    fi
+    if ! "$engine" -m "$model" -f "$input_file" -t "$FREEFLOW_THREADS" \
+        "${language_args[@]}" "${prompt_args[@]}" --no-timestamps --output-txt --output-file "$output_base" \
+        >/dev/null 2>"$RUNTIME_DIR/whisper-error.log"; then
+        notify --urgency=critical "Transcription failed" "See $RUNTIME_DIR/whisper-error.log"
+        return 1
+    fi
+
+    local text
+    text="$(<"$output_base.txt")"
+    if [[ "$FREEFLOW_CLEANUP" == "true" ]]; then
+        text="$(printf '%s' "$text" | "$DATA_DIR/bin/freeflow-cleanup")"
+    fi
+    if [[ -z "${text//[[:space:]]/}" ]]; then
+        notify "Nothing heard" "Try speaking closer to the microphone."
+        return 1
+    fi
+
+    copy_and_paste "$text"
+    notify --expire-time=1800 "Done" "$text"
+    [[ "$remove_after" == "true" ]] && rm -f "$input_file"
+    printf '%s\n' "$text"
+}
+
+cancel_recording() {
+    if is_recording; then
+        local recorder_pid
+        recorder_pid="$(<"$PID_FILE")"
+        kill -TERM "$recorder_pid" 2>/dev/null || true
+    fi
+    rm -f "$PID_FILE" "$AUDIO_FILE"
+    notify "Recording discarded"
+}
+
+toggle() {
+    exec 9>"$LOCK_FILE"
+    flock -n 9 || exit 0
+    if is_recording; then
+        stop_recording
+    else
+        start_recording
+    fi
+}
+
+case "${1:-toggle}" in
+    toggle) exec "$DATA_DIR/bin/freeflow-ui" ;;
+    record-toggle) toggle ;;
+    start) start_recording ;;
+    stop) stop_recording ;;
+    cancel) cancel_recording ;;
+    status)
+        if is_recording; then echo "recording"; else echo "idle"; fi
+        ;;
+    transcribe)
+        [[ $# -eq 2 ]] || { echo "Usage: freeflow transcribe FILE.wav" >&2; exit 2; }
+        transcribe_file "$2"
+        ;;
+    *)
+        echo "Usage: freeflow {toggle|record-toggle|start|stop|cancel|status|transcribe FILE.wav}" >&2
+        exit 2
+        ;;
+esac
